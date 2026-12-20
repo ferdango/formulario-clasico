@@ -1,0 +1,61 @@
+name: Vigilancia del formulario
+
+# Cada día comprueba que el formulario y la base de datos responden.
+# - Mantiene activo el proyecto de Supabase (el plan gratuito lo pausa tras días sin uso).
+# - Si algo falla, el trabajo falla y GitHub envía un correo de aviso al dueño del repositorio.
+# - El día 1 de cada mes registra un latido en el repositorio para que GitHub
+#   no desactive esta tarea programada por inactividad (lo hace a los 60 días).
+
+on:
+  schedule:
+    - cron: "17 13 * * *"   # todos los días, 08:17 en Lima
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  vigilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SITIO: https://charla.peruanaenrusia.com/
+      SUPABASE_URL: https://rbcnjosixvyoodyunjkt.supabase.co
+    steps:
+      - name: La base de datos responde (y se mantiene activa)
+        run: |
+          # La clave pública (anon) es la misma que ya va dentro de la página.
+          KEY=$(curl -fsSL --retry 3 --retry-delay 20 "$SITIO" | grep -o 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*' | head -1)
+          test -n "$KEY" || { echo "::error::No se encontró la clave pública en la página"; exit 1; }
+          for i in 1 2 3 4 5; do
+            CODE=$(curl -s -o respuesta.txt -w '%{http_code}' -X POST \
+              -H "apikey: $KEY" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+              -d '{}' "$SUPABASE_URL/rest/v1/rpc/charla_ping")
+            echo "Intento $i: HTTP $CODE $(cat respuesta.txt)"
+            [ "$CODE" = "200" ] && exit 0
+            # Si el proyecto estaba pausado, la primera llamada lo despierta: esperar y reintentar.
+            sleep 60
+          done
+          echo "::error::Supabase no responde. Revisa el proyecto en supabase.com (puede estar pausado)."
+          exit 1
+
+      - name: La página del formulario carga
+        run: |
+          curl -fsSL --retry 3 --retry-delay 20 -o pagina.html "$SITIO"
+          grep -q 'f-nombres-estudiante' pagina.html || { echo "::error::La página carga pero no tiene el formulario"; exit 1; }
+          echo "Página OK ($(wc -c < pagina.html) bytes)"
+
+      - name: Descargar el repositorio (para el latido mensual)
+        if: github.event_name == 'schedule'
+        uses: actions/checkout@v4
+
+      - name: Registrar latido el día 1
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(TZ=America/Lima date +%d)" != "01" ]; then echo "Hoy no toca latido"; exit 0; fi
+          git config user.name "vigilancia-formulario"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TZ=America/Lima date '+%Y-%m-%d %H:%M' > .github/latido.txt
+          git add .github/latido.txt
+          git commit -m "Latido mensual de la vigilancia del formulario"
+          git push
